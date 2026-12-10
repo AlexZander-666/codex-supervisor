@@ -1,4 +1,5 @@
 import os
+import uuid
 from pathlib import Path
 
 from codex_supervisor.config import load_config
@@ -18,18 +19,17 @@ def resolve_project_root() -> Path:
     return Path(r"C:\Users\black\tools\codex-supervisor")
 
 
-def submit_exec_task(*, cwd: str, prompt: str, priority: int) -> None:
+def submit_exec_task(*, cwd: str, prompt: str, priority: int,
+                     command_id: str | None = None) -> str:
     config = load_config(resolve_project_root())
     inbox = CommandInbox(config.data_dir / "commands")
-    inbox.write_command(
-        {
-            "type": "submit",
-            "kind": TaskKind.EXEC_PROMPT.value,
-            "cwd": cwd,
-            "payload": {"prompt": prompt},
-            "priority": priority,
-        }
-    )
+    command = {
+        "type": "submit", "kind": TaskKind.EXEC_PROMPT.value, "cwd": cwd,
+        "payload": {"prompt": prompt}, "priority": priority,
+    }
+    command["command_id"] = command_id if command_id is not None else uuid.uuid4().hex
+    inbox.write_command(command)
+    return command["command_id"]
 
 
 def write_operator_command(*, command_type: str, task_id: int) -> None:

@@ -366,7 +366,10 @@ class StateStore:
                          "AND lease_owner=? AND status='running'",
                          (expires_at, task.id, task.lease_epoch, task.lease_owner))
 
-    def complete(self, task, status, reason, *, retry_at=None, log_path=None, log_sha=None):
+    def complete(self, task, status, reason, *, retry_at=None, log_path=None, log_sha=None,
+                 channel_until=None, exit_receipt=None):
+        if task.lease_epoch > 0 and task.lease_owner is None:
+            return False
         with self._transaction(write=True) as conn:
             current = conn.execute("SELECT status FROM tasks WHERE id=? AND lease_epoch=? "
                                    "AND lease_owner IS ?", (task.id, task.lease_epoch, task.lease_owner)).fetchone()
@@ -379,13 +382,13 @@ class StateStore:
                              (outbox_status, task.id, task.lease_epoch))
                 if status is TaskStatus.UNKNOWN_DELIVERY and current["status"] in {"paused", "canceled"}:
                     conn.execute("UPDATE tasks SET failure_reason='unknown_delivery' WHERE id=?", (task.id,))
-            if applied and (reason == "auth_blocked" or (reason == "http_429" and retry_at)):
+            if applied and (reason == "auth_blocked" or (reason == "http_429" and channel_until)):
                 conn.execute("INSERT INTO channel_holds VALUES (?,?,?,?) "
                              "ON CONFLICT(channel) DO UPDATE SET reason=excluded.reason,"
                              "until_at=excluded.until_at,task_id=excluded.task_id "
                              "WHERE channel_holds.until_at IS NOT NULL AND "
                              "(excluded.until_at IS NULL OR excluded.until_at > channel_holds.until_at)",
-                             (task.channel, reason, retry_at, task.id))
+                             (task.channel, reason, channel_until, task.id))
             if applied:
                 conn.execute("UPDATE tasks SET status=?,failure_reason=?,next_run_at=?,lease_owner=NULL,"
                              "lease_expires_at=NULL,attempt_count=attempt_count+?,"
@@ -401,8 +404,64 @@ class StateStore:
             if log_path and log_sha:
                 conn.execute("INSERT OR IGNORE INTO artifacts VALUES (?,?, 'attempt_log', ?,?)",
                              (task.id, task.lease_epoch, log_path, log_sha))
+            if exit_receipt:
+                conn.execute("INSERT OR IGNORE INTO artifacts VALUES (?,?, 'guard_exit', ?,?)",
+                             (task.id, task.lease_epoch, *exit_receipt))
             self._event(conn, "attempt_finished", task.id, task.lease_epoch, outcome=outcome, reason=reason)
             return applied
+
+    def accept_exact_replay(self, task_id, epoch, *, receipt_path, frozen_input, verifier_source):
+        """Accept a scoped replay from a trusted local checker, with no IPC route."""
+        receipt_path = Path(receipt_path).resolve(strict=True)
+        receipt_bytes = receipt_path.read_bytes()
+        if len(receipt_bytes) > 65_536:
+            raise ValueError("verification receipt exceeds 64 KiB")
+        receipt = json.loads(receipt_bytes)
+        if not isinstance(receipt, dict):
+            raise ValueError("verification receipt must be an object")
+        receipt_sha = hashlib.sha256(receipt_bytes).hexdigest()
+        input_sha = hashlib.sha256(Path(frozen_input).read_bytes()).hexdigest()
+        verifier_sha = hashlib.sha256(Path(verifier_source).read_bytes()).hexdigest()
+        role = receipt.get("role")
+        if (receipt.get("schema") != "supervisor-exact-replay-v1" or
+                receipt.get("scope") != "fixed-input-only" or receipt.get("verdict") != "accept" or
+                receipt.get("task_id") != task_id or receipt.get("epoch") != epoch or
+                receipt.get("input_manifest_hash") != input_sha or
+                receipt.get("verifier_sha256") != verifier_sha or not isinstance(role, str) or not role):
+            raise ValueError("verification receipt does not match the replay scope and inputs")
+        with self._transaction() as conn:
+            artifact = conn.execute("SELECT path,sha256 FROM artifacts WHERE task_id=? AND epoch=? "
+                                    "AND kind='attempt_log'", (task_id, epoch)).fetchone()
+        if artifact is None or artifact["sha256"] != receipt.get("artifact_sha256"):
+            raise ValueError("verification receipt does not match the original attempt")
+        with Path(artifact["path"]).open("rb") as source:
+            if hashlib.file_digest(source, "sha256").hexdigest() != artifact["sha256"]:
+                raise ValueError("original attempt bytes changed")
+        with self._transaction(write=True) as conn:
+            task = conn.execute("SELECT status,lease_epoch,payload_json FROM tasks WHERE id=?",
+                                (task_id,)).fetchone()
+            if task is None or task["lease_epoch"] != epoch:
+                raise ValueError("verification epoch is no longer current")
+            claim = json.loads(task["payload_json"]).get("claim")
+            if (claim is None or claim["input_manifest_hash"] != input_sha or
+                    claim["claim_id"] != receipt.get("claim_id") or claim["role"] == role):
+                raise ValueError("verification does not match the original claim or independent role")
+            prior = conn.execute("SELECT receipt_sha256 FROM reviews WHERE task_id=? AND epoch=? "
+                                 "AND role=?", (task_id, epoch, role)).fetchone()
+            if prior:
+                if prior[0] == receipt_sha and task["status"] == "succeeded":
+                    return False
+                raise ValueError("the first same-role review is immutable")
+            if task["status"] != "verify_queued":
+                raise ValueError("task is not awaiting verification")
+            conn.execute("INSERT INTO reviews VALUES (?,?,?,?,?,?,?,'accept')",
+                         (task_id, epoch, role, claim["claim_id"], artifact["sha256"],
+                          str(receipt_path), receipt_sha))
+            conn.execute("UPDATE tasks SET status='succeeded', updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                         (task_id,))
+            self._event(conn, "fixed_input_replay_accepted", task_id, epoch, receipt_sha256=receipt_sha,
+                        input_manifest_hash=input_sha, verifier_sha256=verifier_sha)
+        return True
 
     def desired_state(self):
         with self._transaction() as conn:

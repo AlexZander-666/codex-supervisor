@@ -21,6 +21,7 @@ def build_parser() -> argparse.ArgumentParser:
     submit.add_argument("--cwd", required=True)
     submit.add_argument("--prompt", required=True)
     submit.add_argument("--priority", type=int, default=50)
+    submit.add_argument("--command-id")
 
     status = subparsers.add_parser("status")
     status.add_argument("--task-id", type=int, required=True)
@@ -48,8 +49,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "submit":
-        submit_exec_task(cwd=args.cwd, prompt=args.prompt, priority=args.priority)
-        print("queued")
+        try:
+            command_id = submit_exec_task(cwd=args.cwd, prompt=args.prompt, priority=args.priority,
+                                          command_id=args.command_id)
+        except ValueError as exc:
+            parser.error(str(exc))
+        print(f"queued command_id={command_id}")
         return 0
     if args.command == "status":
         print(render_task_status(args.task_id))

@@ -14,6 +14,7 @@ class CommandInbox:
     def write_command(self, command: dict) -> Path:
         command = dict(command)
         command.setdefault("command_id", uuid.uuid4().hex)
+        self.validate_id(command["command_id"])
         temp_path = self.inbox_dir / f".{uuid.uuid4().hex}.tmp"
         final_path = self.inbox_dir / f"{time.time_ns():020d}-{uuid.uuid4().hex}.json"
         with temp_path.open("x", encoding="utf-8") as stream:
@@ -33,9 +34,13 @@ class CommandInbox:
         if not isinstance(data, dict):
             raise ValueError("command must be a JSON object")
         command_id = data.pop("command_id", path.stem)
+        CommandInbox.validate_id(command_id)
+        return command_id, data
+
+    @staticmethod
+    def validate_id(command_id):
         if not isinstance(command_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", command_id):
             raise ValueError("invalid command_id")
-        return command_id, data
 
     def acknowledge(self, path, *, quarantine=False):
         if quarantine:

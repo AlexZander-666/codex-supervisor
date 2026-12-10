@@ -51,6 +51,7 @@ class Worker:
 def launch_task(
     *, config: SupervisorConfig, task_kind: TaskKind, cwd: str, payload: dict,
     log_path: Path,
+    exit_token: str,
 ) -> Worker:
     command = build_codex_command(config=config, task_kind=task_kind, cwd=cwd, payload=payload)
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -66,7 +67,7 @@ def launch_task(
         read_fd, write_fd = os.pipe()
         try:
             script = Path(__file__).with_name("worker_guard.py")
-            process = subprocess.Popen([sys.executable, str(script), str(read_fd), *command],
+            process = subprocess.Popen([sys.executable, str(script), str(read_fd), str(log_path), exit_token, *command],
                                        cwd=cwd, stdout=handle, stderr=subprocess.STDOUT,
                                        pass_fds=(read_fd,), start_new_session=True)
         except BaseException:
@@ -88,3 +89,33 @@ def process_identity(pid):
         return f"{boot_id}:{stat[19]}"
     except FileNotFoundError:
         return None
+
+
+
+def worker_returncode(process):
+    if not sys.platform.startswith("linux") or process.returncode is not None:
+        return process.poll()
+    # Keep the direct child PID allocated until its original group is drained.
+    try:
+        status = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:
+        return process.poll()
+    if status is None:
+        return None
+    return status.si_status if status.si_code == os.CLD_EXITED else -status.si_status
+
+
+def live_group_members(group):
+    if not sys.platform.startswith("linux"):
+        return []
+    live = []
+    for path in Path("/proc").iterdir():
+        if not path.name.isdigit():
+            continue
+        try:
+            stat = (path / "stat").read_text().rsplit(")", 1)[1].split()
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+        if stat[0] != "Z" and int(stat[2]) == group and int(stat[3]) == group:
+            live.append(int(path.name))
+    return live

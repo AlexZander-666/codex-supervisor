@@ -130,6 +130,10 @@ class Namespace:
                     assert digest(log) == attempt["log_sha256"]
                     report["files"].append({"path": log, "sha256": attempt["log_sha256"]})
                 report["attempts"].append(attempt)
+            for artifact in self.rows("SELECT path,sha256 FROM artifacts WHERE task_id=? AND kind='guard_exit'",
+                                      (task_id,)):
+                assert digest(artifact["path"]) == artifact["sha256"]
+                report["files"].append(artifact)
         for path in sorted(self.root.glob("daemon-*.log")):
             report["files"].append({"path": str(path), "sha256": digest(path)})
         return report
@@ -183,8 +187,20 @@ def c2(ns, provider):
     complete(ns, task)
     times = [at for path, at in provider.calls if path == "/real-429"]
     assert len(times) == 2 and 1 <= times[1] - times[0] < 3.5
-    return [task], {"scope": "actual loopback HTTP 429 with Retry-After; no provider account",
-                    "request_times": times, "force_ready_calls": 0}
+    ns.submit("rl-no-budget", f"http exhaust-429 {provider.server_port}",
+              retry_policy={"max_attempts": 1, "max_retry_elapsed": 30})
+    exhausted = ns.task_id("rl-no-budget")
+    ns.status(exhausted, TaskStatus.EXHAUSTED)
+    ns.submit("independent-after-exhaustion", f"http exhaust-429 {provider.server_port}")
+    subsequent = ns.task_id("independent-after-exhaustion")
+    complete(ns, subsequent)
+    held_times = [at for path, at in provider.calls if path == "/exhaust-429"]
+    assert len(held_times) == 2 and held_times[1] - held_times[0] >= 1
+    return [task, exhausted, subsequent], {
+        "scope": "actual loopback HTTP 429 with Retry-After; no provider account",
+        "request_times": times, "force_ready_calls": 0,
+        "account_cooldown_after_exhausted_attempt": held_times[1] - held_times[0],
+    }
 
 
 def c3(ns):
@@ -202,9 +218,23 @@ def c3(ns):
     assert [row["reason"] for row in rows] == ["worker_killed:9", "worker_timeout"]
     success = ns.rows("SELECT task_id,finished_at FROM attempts WHERE epoch=2 ORDER BY task_id")
     assert success[0]["finished_at"] < rows[1]["finished_at"]
-    return tasks, {"killed_actual_worker_pid": worker_pid, "identity": identity,
+    ns.submit("guard-kill", "fail-once guard-loss", retry_safe=True)
+    guard_task = ns.task_id("guard-kill")
+    guard = ns.pid(guard_task)
+    guard_marker = ns.work / "guard-loss.started"
+    old_child = wait_for(lambda: int(guard_marker.read_text()) if guard_marker.exists()
+                         and guard_marker.stat().st_size else PENDING)
+    old_identity = process_identity(old_child)
+    assert old_identity
+    os.kill(guard["pid"], signal.SIGKILL)
+    guard_final = complete(ns, guard_task)
+    assert guard_final.lease_epoch == 2 and process_identity(old_child) != old_identity
+    [dead_guard] = ns.rows("SELECT reason, outcome FROM attempts WHERE task_id=? AND epoch=1", (guard_task,))
+    assert dead_guard == {"reason": "worker_killed:9", "outcome": "backing_off"}
+    return tasks + [guard_task], {"killed_actual_worker_pid": worker_pid, "identity": identity,
                    "recovered_epochs": [item.lease_epoch for item in completed],
-                   "other_worker_continued_during_timeout": True}
+                   "other_worker_continued_during_timeout": True,
+                   "external_guard_kill_pid": guard["pid"], "its_child_reaped": True}
 
 
 def c4(ns):
@@ -228,9 +258,27 @@ def c4(ns):
     assert final.lease_epoch == 2 and ns.store.count_active_tasks() == 0
     effective = ns.rows("SELECT * FROM attempts WHERE outcome='execution_complete'")
     assert len(effective) == 1
-    return [task], {"old_controller_pid": leader.pid, "old_guard_pid": old["pid"],
-                    "old_worker_pid": child, "replacement_pid": replacement.pid,
-                    "old_epoch_commit_refused": True, "effective_results": len(effective)}
+    ns.submit("completed-before-controller-loss", "sleep completed-before-loss 0.6", retry_safe=True)
+    finished_before_loss = ns.task_id("completed-before-controller-loss")
+    active = ns.pid(finished_before_loss)
+    replacement.send_signal(signal.SIGSTOP)
+    pathname = ns.data / "logs" / f"task-{finished_before_loss}" / "attempt-1.exit.json"
+    wait_for(lambda: True if pathname.exists() else PENDING)
+    replacement.kill()
+    replacement.wait(4)
+    after_readback, _ = ns.start()
+    final2 = complete(ns, finished_before_loss)
+    assert final2.lease_epoch == 1
+    assert ns.rows("SELECT reason FROM attempts WHERE task_id=?", (finished_before_loss,)) == [{"reason": None}]
+    return [task, finished_before_loss], {
+        "old_controller_pid": leader.pid, "old_guard_pid": old["pid"],
+        "old_worker_pid": child, "replacement_pid": replacement.pid,
+        "old_epoch_commit_refused": True, "effective_results": len(effective),
+        "durable_worker_exit_before_controller_loss": {
+            "guard_pid": active["pid"], "exit_receipt": str(pathname), "receipt_sha256": digest(pathname),
+            "result_readback_controller": after_readback.pid, "effective_epoch": final2.lease_epoch,
+        },
+    }
 
 
 def c5(ns):
@@ -239,7 +287,11 @@ def c5(ns):
     command_id, body = ns.inbox.load(ns.inbox.pending()[0])
     committed = ns.store.apply_command(command_id, body)
     assert len(ns.inbox.pending()) == 1
-    ns.submit("same", "sleep once 0.05")
+    duplicate_cli = subprocess.run(
+        [PYTHON, "-m", "codex_supervisor", "submit", "--cwd", str(ns.work), "--prompt",
+         "sleep once 0.05", "--command-id", "same"], env=ns.env, cwd=ns.work,
+        capture_output=True, text=True, check=True)
+    assert "command_id=same" in duplicate_cli.stdout
     ns.submit("same", "sleep conflicting 0.05")
     ns.start()
     task = ns.task_id("same")
@@ -284,18 +336,26 @@ def c7(ns):
     wait_for(lambda: True if process_identity(child) != identity else PENDING)
     wait_for(lambda: True if ns.store.get_task(task).lease_owner is None else PENDING)
     assert not ns.store.complete(epoch, TaskStatus.EXECUTION_COMPLETE, None)
-    ns.send("stop", type="desired_state", value="stopped")
-    wait_for(lambda: True if ns.store.desired_state() == "stopped" else PENDING)
+    ns.submit("stopping", "fail-once stopping", retry_safe=True)
+    interrupted = ns.task_id("stopping")
+    ns.status(interrupted, TaskStatus.RUNNING)
+    leader.send_signal(signal.SIGSTOP)
+    assert ns.store.apply_command("durable-stop", {"type": "desired_state", "value": "stopped"})["status"] == "accepted"
     ns.submit("queued-after-stop", "sleep future 0.05")
-    queued = ns.task_id("queued-after-stop")
     leader.kill()
     leader.wait(4)
     ns.start()
-    time.sleep(0.3)
+    queued = ns.task_id("queued-after-stop")
+    escaped = ns.status(interrupted, TaskStatus.PAUSED)
+    assert escaped.failure_reason == "desired_stopped" and escaped.lease_epoch == 1
     assert ns.store.desired_state() == "stopped"
     assert ns.store.get_task(queued).lease_epoch == 0
-    return [task, queued], {"real_canceled_worker_pid": child, "canceled_commit_refused": True,
-                            "desired_stop_survived_controller_restart": True}
+    ns.send("global-continue", type="desired_state", value="running")
+    complete(ns, queued)
+    assert ns.store.get_task(interrupted).status is TaskStatus.PAUSED
+    return [task, queued, interrupted], {"real_canceled_worker_pid": child, "canceled_commit_refused": True,
+                            "desired_stop_survived_controller_restart": True,
+                            "crash_after_stop_before_child_drain": "paused at epoch 1"}
 
 
 def c8(ns):

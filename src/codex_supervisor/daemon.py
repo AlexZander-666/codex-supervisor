@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 import hashlib
+import json
 import os
 from pathlib import Path
 from threading import Thread
@@ -15,7 +16,9 @@ from codex_supervisor.config import SupervisorConfig, load_config
 from codex_supervisor.ipc import CommandInbox
 from codex_supervisor.log_parser import classify_session_file
 from codex_supervisor.models import TaskKind, TaskRecord, TaskStatus
-from codex_supervisor.runner import Worker, launch_task, process_identity
+from codex_supervisor.runner import (
+    Worker, launch_task, live_group_members, process_identity, worker_returncode,
+)
 from codex_supervisor.scheduler import Scheduler
 from codex_supervisor.session_monitor import SessionMonitor
 from codex_supervisor.service import resolve_project_root
@@ -54,6 +57,7 @@ class RunningTask:
     deadline: float
     renew_at: float
     termination_reason: str | None = None
+    group_signaled: bool = False
 
 
 class Supervisor:
@@ -75,7 +79,7 @@ class Supervisor:
         self._read_commands()
         desired = self.store.desired_state()
         self._poll_workers(desired)
-        self._reconcile_abandoned()
+        self._reconcile_abandoned(desired)
         if desired != "running":
             return
         monotonic_now = time.monotonic()
@@ -140,12 +144,43 @@ class Supervisor:
                          "retry_safe": True},
                 priority=100, session_id=finding.session_id, incident_key=finding.incident_key)
 
+    def _log_path(self, task):
+        return self.config.data_dir / "logs" / f"task-{task.id}" / f"attempt-{task.lease_epoch}.jsonl"
+
+    @staticmethod
+    def _exit_token(task):
+        return f"{task.lease_owner}:{task.id}:{task.lease_epoch}"
+
+    def _guard_receipt(self, task, log_path, pid):
+        if not sys.platform.startswith("linux") or not log_path or not pid:
+            return None
+        path = log_path.with_suffix(".exit.json")
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            return None
+        try:
+            receipt = json.loads(raw)
+            if (not isinstance(receipt, dict) or receipt.get("schema") != "supervisor-exit-v1" or
+                    receipt.get("token") != self._exit_token(task) or receipt.get("guard_pid") != pid or
+                    type(receipt.get("exit_code")) is not int):
+                raise ValueError("invalid guard exit receipt")
+            with log_path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != receipt.get("log_sha256"):
+                    raise ValueError("guard log bytes changed")
+        except (ValueError, OSError):
+            return ("exit_receipt_invalid", None)
+        path.chmod(0o400)
+        return (self._exit_reason(log_path, receipt["exit_code"]),
+                (str(path), hashlib.sha256(raw).hexdigest()))
+
     def _start(self, task):
-        log_path = self.config.data_dir / "logs" / f"task-{task.id}" / f"attempt-{task.lease_epoch}.jsonl"
+        log_path = self._log_path(task)
         worker = None
         try:
             worker = launch_task(config=self.config, task_kind=task.kind, cwd=task.cwd,
-                                 payload=task.payload, log_path=log_path)
+                                 payload=task.payload, log_path=log_path,
+                                 exit_token=self._exit_token(task))
             identity = process_identity(worker.process.pid)
             if sys.platform.startswith("linux") and identity is None:
                 raise RuntimeError("worker died before its durable attachment")
@@ -169,16 +204,28 @@ class Supervisor:
         now = time.monotonic()
         for task_id, running in list(self.running.items()):
             current = self.store.get_task(task_id)
+            process = running.worker.process
+            returncode = worker_returncode(process)
+            exit_receipt = None
             if running.termination_reason:
-                if running.worker.process.poll() is None:
+                if returncode is None or live_group_members(process.pid):
                     continue
                 reason = running.termination_reason
             elif current.status in {TaskStatus.CANCELED, TaskStatus.PAUSED} or desired == "stopped":
                 running.termination_reason = "operator_interrupted" if desired != "stopped" else "desired_stopped"
                 self._kill_worker(running)
                 continue
-            elif (returncode := running.worker.process.poll()) is not None:
-                reason = self._exit_reason(running, returncode)
+            elif returncode is not None:
+                self._kill_worker(running)
+                if live_group_members(process.pid):
+                    continue
+                completed = self._guard_receipt(running.task, running.log, process.pid)
+                if completed is not None:
+                    reason, exit_receipt = completed
+                elif sys.platform.startswith("linux") and returncode == 0:
+                    reason = "exit_receipt_missing"
+                else:
+                    reason = self._exit_reason(running.log, returncode)
             elif now >= running.deadline:
                 running.termination_reason = "worker_timeout"
                 self._kill_worker(running)
@@ -190,16 +237,18 @@ class Supervisor:
                 continue
             running.worker.close_gate()
             running.worker.process.poll()
-            self._finish(running.task, running.log, reason)
+            self._finish(running.task, running.log, reason, exit_receipt=exit_receipt)
             del self.running[task_id]
 
     @staticmethod
-    def _exit_reason(running, exit_code):
-        finding = classify_session_file(running.log)
+    def _exit_reason(log_path, exit_code):
+        finding = classify_session_file(log_path)
         if exit_code == 75:
             return ("auth_blocked", None)
         if finding:
             return (finding.reason, finding.retry_after)
+        if exit_code < 0:
+            return f"worker_killed:{-exit_code}"
         if exit_code != 0:
             return f"worker_killed:{exit_code - 128}" if 129 <= exit_code <= 192 else f"child_exit:{exit_code}"
         return None
@@ -207,22 +256,26 @@ class Supervisor:
     @staticmethod
     def _kill_worker(running):
         process = running.worker.process
-        if process.poll() is not None:
+        if running.group_signaled:
             return
         if sys.platform.startswith("linux"):
-            identity = process_identity(process.pid)
-            if identity is None:
+            if process.returncode is not None:
                 return
-            if running.identity != identity:
-                raise RuntimeError("worker PID lost its process identity")
+            observed = worker_returncode(process)
+            if observed is None and process_identity(process.pid) != running.identity:
+                if worker_returncode(process) is None:
+                    raise RuntimeError("worker PID lost its process identity")
+            if process.returncode is not None:
+                return
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-        else:
+        elif process.poll() is None:
             process.kill()
+        running.group_signaled = True
 
-    def _reconcile_abandoned(self):
+    def _reconcile_abandoned(self, desired):
         for row in self.store.active_tasks():
             task = self.store.get_task(row["id"])
             if task.id in self.running:
@@ -235,16 +288,30 @@ class Supervisor:
                 except ProcessLookupError:
                     pass
                 if process_identity(pid) == identity:
-                    # A SIGKILL can take time. Hold the claim until the process is gone.
                     continue
-            log_path = Path(row["log_path"]) if row["log_path"] else None
-            self._finish(task, log_path, "controller_lost" if task.lease_epoch else "legacy_lease")
+            if pid and identity and live_group_members(pid):
+                # An unseen group member may still have the original output file open.
+                continue
+            log_path = Path(row["log_path"]) if row["log_path"] else self._log_path(task)
+            reason = "controller_lost" if task.lease_epoch else "legacy_lease"
+            if task.lease_epoch and pid is None and sys.platform.startswith("linux"):
+                # The worker gate cannot let a command run before bind_process commits.
+                reason = "prelaunch_interrupted"
+            exit_receipt = None
+            if desired == "stopped" and task.lease_epoch:
+                reason = "desired_stopped"
+            elif task.status in {TaskStatus.CANCELED, TaskStatus.PAUSED}:
+                reason = "operator_interrupted"
+            elif completed := self._guard_receipt(task, log_path, pid):
+                reason, exit_receipt = completed
+            self._finish(task, log_path, reason, exit_receipt=exit_receipt)
 
-    def _finish(self, task, log_path, reason):
+    def _finish(self, task, log_path, reason, *, exit_receipt=None):
         retry_after = None
         if isinstance(reason, tuple):
             reason, retry_after = reason
-        status, delay = self._outcome(task, reason, retry_after)
+        retry_deadline = self._retry_deadline(task, retry_after)
+        status, delay = self._outcome(task, reason, retry_deadline)
         digest = None
         if log_path is not None and log_path.is_file():
             with log_path.open("rb") as stream:
@@ -255,13 +322,24 @@ class Supervisor:
         else:
             log_path = None
         self.store.complete(task, status, reason, retry_at=delay,
-                            log_path=str(log_path) if log_path else None, log_sha=digest)
+                            log_path=str(log_path) if log_path else None, log_sha=digest,
+                            channel_until=retry_deadline if reason == "http_429" else None,
+                            exit_receipt=exit_receipt)
 
-    def _outcome(self, task, reason, retry_after):
+    def _retry_deadline(self, task, retry_after):
+        base = min(self.config.retry_cap_seconds,
+                   self.config.retry_base_seconds * 2 ** min(task.attempt_count, 30))
+        digest = hashlib.sha256(f"{task.id}:{task.lease_epoch}".encode()).digest()[0]
+        delay = max(retry_after or 0, min(self.config.retry_cap_seconds, base * (1 + digest / 1024)))
+        return time.time() + delay
+
+    def _outcome(self, task, reason, retry_deadline):
         if reason == "auth_blocked":
             return TaskStatus.AUTH_BLOCKED, None
-        if reason == "unknown_delivery" or (task.payload.get("external_delivery") and
-                reason != "http_429" and not (reason or "").startswith("launch_error:")):
+        if reason in {"unknown_delivery", "exit_receipt_invalid", "exit_receipt_missing"} or (
+                task.payload.get("external_delivery") and
+                reason not in {"http_429", "prelaunch_interrupted"} and
+                not (reason or "").startswith("launch_error:")):
             return TaskStatus.UNKNOWN_DELIVERY, None
         if task.lease_epoch == 0:
             return TaskStatus.UNKNOWN_DELIVERY, None
@@ -271,39 +349,46 @@ class Supervisor:
             return TaskStatus.EXECUTION_COMPLETE, None
         if reason in {"desired_stopped", "operator_interrupted"}:
             return TaskStatus.PAUSED, None
-        retryable = reason == "http_429" or (task.payload.get("retry_safe") and
+        retryable = reason in {"http_429", "prelaunch_interrupted"} or (task.payload.get("retry_safe") and
             (reason in {"stream_disconnect", "worker_timeout", "controller_lost"} or
              reason.startswith("worker_killed:")))
         if not retryable:
             if reason in {"stream_disconnect", "controller_lost"}:
                 return TaskStatus.UNKNOWN_DELIVERY, None
             return TaskStatus.FAILED, None
-        base = min(self.config.retry_cap_seconds,
-                   self.config.retry_base_seconds * 2 ** min(task.attempt_count, 30))
-        digest = hashlib.sha256(f"{task.id}:{task.lease_epoch}".encode()).digest()[0]
-        delay = max(retry_after or 0, min(self.config.retry_cap_seconds, base * (1 + digest / 1024)))
-        now = time.time()
-        elapsed = now - (task.first_attempt_at or now)
+        start = task.first_attempt_at or time.time()
         policy = task.payload.get("retry_policy", {})
         max_attempts = min(self.config.max_attempts, policy.get("max_attempts", self.config.max_attempts))
         max_elapsed = min(self.config.retry_budget_seconds,
                           policy.get("max_retry_elapsed", self.config.retry_budget_seconds))
-        if task.lease_epoch >= max_attempts or elapsed + delay > max_elapsed:
+        if task.lease_epoch >= max_attempts or retry_deadline - start > max_elapsed:
             return TaskStatus.EXHAUSTED, None
-        return TaskStatus.BACKING_OFF, now + delay
+        return TaskStatus.BACKING_OFF, retry_deadline
 
     def close(self):
         for running in self.running.values():
             self._kill_worker(running)
             running.worker.close_gate()
         deadline = time.monotonic() + 2
+        desired = self.store.desired_state()
         for running in self.running.values():
-            if running.worker.process.poll() is None:
+            process = running.worker.process
+            if process.poll() is None:
                 try:
-                    running.worker.process.wait(timeout=max(0, deadline - time.monotonic()))
+                    process.wait(timeout=max(0, deadline - time.monotonic()))
                 except subprocess.TimeoutExpired:
                     continue
-            self._finish(running.task, running.log, "controller_lost")
+            if live_group_members(process.pid):
+                continue
+            reason = "desired_stopped" if desired == "stopped" else "controller_lost"
+            exit_receipt = None
+            if desired != "stopped" and self.store.get_task(running.task.id).status not in {
+                TaskStatus.CANCELED, TaskStatus.PAUSED
+            }:
+                completed = self._guard_receipt(running.task, running.log, process.pid)
+                if completed is not None:
+                    reason, exit_receipt = completed
+            self._finish(running.task, running.log, reason, exit_receipt=exit_receipt)
         self.running.clear()
 
 
