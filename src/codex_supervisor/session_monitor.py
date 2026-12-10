@@ -6,17 +6,20 @@ from codex_supervisor.log_parser import SessionFinding, classify_session_file
 class SessionMonitor:
     def __init__(self, sessions_root: Path) -> None:
         self.sessions_root = sessions_root
-        self.seen_keys: set[tuple[str, str]] = set()
+        self.seen_keys: set[str] = set()
 
     def scan(self) -> list[SessionFinding]:
-        findings: list[SessionFinding] = []
+        findings = []
         for session_file in self.sessions_root.rglob("*.jsonl"):
-            finding = classify_session_file(session_file)
-            if finding is None:
+            try:
+                finding = classify_session_file(session_file)
+            except (FileNotFoundError, PermissionError):
                 continue
-            dedupe_key = (finding.session_id, finding.reason)
-            if dedupe_key in self.seen_keys:
+            if (finding is None or not finding.session_id or not finding.cwd or
+                    finding.reason not in {"http_429", "stream_disconnect"}):
                 continue
-            self.seen_keys.add(dedupe_key)
+            if finding.incident_key in self.seen_keys:
+                continue
             findings.append(finding)
+            self.seen_keys.add(finding.incident_key)
         return findings

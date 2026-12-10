@@ -4,6 +4,7 @@ from pathlib import Path
 from codex_supervisor.config import load_config
 from codex_supervisor.ipc import CommandInbox
 from codex_supervisor.models import TaskKind
+from codex_supervisor.paths import task_log_paths
 from codex_supervisor.state import StateStore
 from codex_supervisor.tui_state import TaskSnapshot, load_task_snapshots
 
@@ -12,6 +13,8 @@ def resolve_project_root() -> Path:
     root = os.environ.get("CODEX_SUPERVISOR_PROJECT_ROOT")
     if root:
         return Path(root)
+    if os.name != "nt":
+        return Path.home() / ".local/state/codex-supervisor"
     return Path(r"C:\Users\black\tools\codex-supervisor")
 
 
@@ -66,7 +69,10 @@ def render_task_list() -> str:
 
 def read_task_logs(task_id: int) -> str:
     config = load_config(resolve_project_root())
-    log_path = config.data_dir / "logs" / f"task-{task_id}.jsonl"
-    if not log_path.exists():
-        return ""
-    return log_path.read_text(encoding="utf-8")
+    return "\n".join(path.read_text(encoding="utf-8", errors="replace")
+                     for path in task_log_paths(config.data_dir, task_id))
+
+
+def write_desired_state(value: str) -> None:
+    config = load_config(resolve_project_root())
+    CommandInbox(config.data_dir / "commands").write_command({"type": "desired_state", "value": value})

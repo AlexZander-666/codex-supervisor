@@ -1,0 +1,8 @@
+[Unit]
+Description=Recheck failed Codex Supervisor (%i)
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/codex-supervisor/%i.env
+ExecStart=/usr/bin/env ${SUPERVISOR_PYTHON} -m codex_supervisor.recovery codex-supervisor@%i.service
+WorkingDirectory=%h

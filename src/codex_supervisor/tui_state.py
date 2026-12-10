@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 
 from codex_supervisor.models import TaskRecord
+from codex_supervisor.paths import task_log_paths
 from codex_supervisor.state import StateStore
 
 
@@ -24,10 +25,10 @@ def build_task_snapshot(task: TaskRecord, log_path: Path) -> TaskSnapshot:
     stage = "idle"
     current_command = ""
     recent_lines: list[str] = []
-    error = ""
+    error = task.failure_reason or ""
 
     if log_path.exists():
-        for raw_line in log_path.read_text(encoding="utf-8").splitlines():
+        for raw_line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
             try:
                 data = json.loads(raw_line)
             except json.JSONDecodeError:
@@ -57,7 +58,8 @@ def build_task_snapshot(task: TaskRecord, log_path: Path) -> TaskSnapshot:
 def load_task_snapshots(store: StateStore, data_dir: Path) -> list[TaskSnapshot]:
     snapshots = []
     for task in store.list_tasks(limit=200):
-        log_path = data_dir / "logs" / f"task-{task.id}.jsonl"
+        paths = task_log_paths(data_dir, task.id)
+        log_path = paths[-1] if paths else data_dir / "logs" / f"task-{task.id}.jsonl"
         snapshots.append(build_task_snapshot(task, log_path))
     return sorted(
         snapshots,

@@ -1,7 +1,7 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from codex_supervisor.models import TaskRecord, TaskStatus
+from codex_supervisor.models import TaskRecord
 from codex_supervisor.state import StateStore
 
 
@@ -10,22 +10,12 @@ class Scheduler:
     store: StateStore
     max_concurrency: int
     lease_owner: str
+    lease_seconds: float = 30
+    channel_limits: dict[str, int] = field(default_factory=dict)
 
     def claim_ready_tasks(self) -> list[TaskRecord]:
-        running_count = self.store.count_active_tasks()
-        available_slots = max(0, self.max_concurrency - running_count)
-        if available_slots == 0:
-            return []
-        ready = self.store.list_ready_tasks(limit=available_slots)
-        claimed: list[TaskRecord] = []
-        for task in ready:
-            self.store.transition_task(
-                task.id,
-                TaskStatus.LAUNCHING,
-                lease_owner=self.lease_owner,
-            )
-            claimed.append(self.store.get_task(task.id))
-        return claimed
+        return self.store.claim(self.lease_owner, self.max_concurrency,
+                                self.lease_seconds, self.channel_limits)
 
     def mark_backoff(self, task_id: int, seconds: int) -> None:
         run_at = datetime.now(timezone.utc).timestamp() + seconds

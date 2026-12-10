@@ -7,6 +7,7 @@ from codex_supervisor.service import (
     render_task_status,
     submit_exec_task,
     write_operator_command,
+    write_desired_state,
 )
 
 
@@ -38,6 +39,8 @@ def build_parser() -> argparse.ArgumentParser:
     logs = subparsers.add_parser("logs")
     logs.add_argument("--task-id", type=int, required=True)
     subparsers.add_parser("tui")
+    desired = subparsers.add_parser("desired-state")
+    desired.add_argument("value", choices=["running", "paused", "stopped"])
     return parser
 
 
@@ -60,6 +63,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "logs":
         print(read_task_logs(args.task_id))
+        return 0
+    if args.command == "desired-state":
+        write_desired_state(args.value)
+        print("queued")
         return 0
     if args.command == "tui":
         from codex_supervisor.tui_app import run_tui

@@ -1,0 +1,20 @@
+[Unit]
+Description=Codex Supervisor (%i)
+StartLimitIntervalSec=15min
+StartLimitBurst=5
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/codex-supervisor/%i.env
+ExecStart=/usr/bin/env ${SUPERVISOR_PYTHON} -m codex_supervisor start-daemon
+WorkingDirectory=%h
+Restart=on-failure
+RestartSec=8s
+TimeoutStopSec=6s
+KillMode=control-group
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
