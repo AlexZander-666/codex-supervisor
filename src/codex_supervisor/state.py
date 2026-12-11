@@ -64,6 +64,16 @@ CREATE TABLE IF NOT EXISTS channel_holds (
     until_at REAL,
     task_id INTEGER NOT NULL REFERENCES tasks(id)
 );
+CREATE TABLE IF NOT EXISTS provider_faults (
+    channel TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    first_at REAL NOT NULL,
+    last_at REAL NOT NULL,
+    failure_count INTEGER NOT NULL,
+    deadline REAL NOT NULL,
+    count_limit INTEGER NOT NULL,
+    PRIMARY KEY(channel,reason)
+);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -195,6 +205,33 @@ class StateStore:
         claim_key = claim["claim_id"] if claim else payload.get("claim_key")
         if claim_key is not None and (not isinstance(claim_key, str) or not claim_key):
             raise ValueError("invalid claim key")
+        if payload.get("external_delivery"):
+            marker = payload.get("external_marker")
+            if marker is not None and (not isinstance(marker, str) or not marker.strip() or len(marker) > 512):
+                raise ValueError("invalid external marker")
+            # A new command/task ID is not proof the previous send failed. Include outstanding
+            # and still queued sends so concurrent submissions cannot both arm the same payload.
+            prior = conn.execute(
+                "SELECT t.id,t.payload_json,t.session_id FROM tasks t WHERE t.channel=? "
+                "AND json_extract(t.payload_json,'$.external_delivery')=1 AND "
+                "(json_extract(t.payload_json,'$.external_marker')=? OR "
+                "json_extract(t.payload_json,'$.prompt')=?) ORDER BY t.id", (channel, marker, payload["prompt"]))
+            for row in prior:
+                old_payload = json.loads(row["payload_json"])
+                same_target = row["session_id"] == session_id
+                same_claim = old_payload.get("claim", {}).get("input_manifest_hash") == (
+                    payload.get("claim", {}).get("input_manifest_hash"))
+                same_body = same_target and same_claim and old_payload["prompt"] == payload["prompt"]
+                if marker is not None and marker == old_payload.get("external_marker"):
+                    if not same_body:
+                        raise ValueError("external marker has different frozen content")
+                    return row["id"]
+                if same_body and marker is None and old_payload.get("external_marker") is None:
+                    return row["id"]
+                if same_body and conn.execute(
+                        "SELECT 1 FROM outbox WHERE task_id=? AND status IN ('armed','send_unknown')",
+                        (row["id"],)).fetchone():
+                    raise ValueError("original external send still awaiting reconciliation")
         cursor = conn.execute(
             "INSERT OR IGNORE INTO tasks(kind,status,cwd,payload_json,priority,session_id,"
             "channel,incident_key,claim_key) VALUES (?, 'queued', ?, ?, ?, ?, ?, ?, ?)",
@@ -287,6 +324,8 @@ class StateStore:
                 (now,)).fetchall()
             holds = {row[0] for row in conn.execute("SELECT channel FROM channel_holds "
                       "WHERE until_at IS NULL OR until_at>?", (now,))}
+            holds.update(row[0] for row in conn.execute(
+                "SELECT channel FROM provider_faults WHERE failure_count>=count_limit OR deadline<=?", (now,)))
             claimed = []
             for row in rows:
                 if available < 1:
@@ -367,7 +406,7 @@ class StateStore:
                          (expires_at, task.id, task.lease_epoch, task.lease_owner))
 
     def complete(self, task, status, reason, *, retry_at=None, log_path=None, log_sha=None,
-                 channel_until=None, exit_receipt=None):
+                 channel_until=None, exit_receipt=None, shared_budget=None):
         if task.lease_epoch > 0 and task.lease_owner is None:
             return False
         with self._transaction(write=True) as conn:
@@ -382,6 +421,20 @@ class StateStore:
                              (outbox_status, task.id, task.lease_epoch))
                 if status is TaskStatus.UNKNOWN_DELIVERY and current["status"] in {"paused", "canceled"}:
                     conn.execute("UPDATE tasks SET failure_reason='unknown_delivery' WHERE id=?", (task.id,))
+            if applied and shared_budget is not None and reason in {"http_429", "stream_disconnect"}:
+                now = time.time()
+                count_limit, max_elapsed = shared_budget
+                conn.execute("INSERT INTO provider_faults VALUES (?,?,?,?,?,?,?) "
+                             "ON CONFLICT(channel,reason) DO UPDATE SET last_at=excluded.last_at,"
+                             "failure_count=provider_faults.failure_count+1",
+                             (task.channel, reason, now, now, 1, now + max_elapsed, count_limit))
+                self._event(conn, "shared_failure", task.id, task.lease_epoch,
+                            channel=task.channel, reason=reason)
+            if applied and reason is None:
+                # A success which was already in flight before a new fault is not a health probe.
+                conn.execute("DELETE FROM provider_faults WHERE channel=? AND last_at<="
+                             "(SELECT started_at FROM attempts WHERE task_id=? AND epoch=?)",
+                             (task.channel, task.id, task.lease_epoch))
             if applied and (reason == "auth_blocked" or (reason == "http_429" and channel_until)):
                 conn.execute("INSERT INTO channel_holds VALUES (?,?,?,?) "
                              "ON CONFLICT(channel) DO UPDATE SET reason=excluded.reason,"
@@ -409,6 +462,26 @@ class StateStore:
                              (task.id, task.lease_epoch, *exit_receipt))
             self._event(conn, "attempt_finished", task.id, task.lease_epoch, outcome=outcome, reason=reason)
             return applied
+
+    def clear_provider_fault(self, receipt, receipt_sha256):
+        """Apply the operator's independently obtained provider-health evidence once for this incident."""
+        raw = Path(receipt).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != receipt_sha256:
+            raise ValueError("health evidence digest changed")
+        data = json.loads(raw)
+        with self._transaction(write=True) as conn:
+            row = conn.execute("SELECT last_at FROM provider_faults WHERE channel=? AND reason=?",
+                               (data["channel"], data["reason"])).fetchone()
+            if row is None or data["last_failure_at"] != row[0]:
+                return False
+            if (data.get("provider_status") != "recovered" or not data.get("source", "").strip()
+                    or not row[0] < data["observed_at"] <= time.time()):
+                raise ValueError("missing newer provider health observation")
+            self._event(conn, "shared_failure_recovered", channel=data["channel"], reason=data["reason"],
+                        receipt=str(Path(receipt).resolve()), sha256=receipt_sha256)
+            conn.execute("DELETE FROM provider_faults WHERE channel=? AND reason=?",
+                         (data["channel"], data["reason"]))
+            return True
 
     def accept_exact_replay(self, task_id, epoch, *, receipt_path, frozen_input, verifier_source):
         """Accept a scoped replay from a trusted local checker, with no IPC route."""

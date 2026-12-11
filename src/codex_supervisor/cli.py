@@ -1,3 +1,4 @@
+from pathlib import Path
 import argparse
 
 from codex_supervisor.daemon import run_forever
@@ -16,6 +17,9 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     subparsers.add_parser("start-daemon")
+    recovered = subparsers.add_parser("recover-provider")
+    recovered.add_argument("--receipt", required=True, type=Path)
+    recovered.add_argument("--sha256", required=True)
 
     submit = subparsers.add_parser("submit")
     submit.add_argument("--cwd", required=True)
@@ -48,6 +52,15 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "recover-provider":
+        from codex_supervisor.config import load_config
+        from codex_supervisor.service import resolve_project_root
+        from codex_supervisor.state import StateStore
+        store = StateStore(load_config(resolve_project_root()).data_dir / "supervisor.db")
+        if not store.clear_provider_fault(args.receipt, args.sha256):
+            print("No matching current incident")
+            return 1
+        return 0
     if args.command == "submit":
         try:
             command_id = submit_exec_task(cwd=args.cwd, prompt=args.prompt, priority=args.priority,

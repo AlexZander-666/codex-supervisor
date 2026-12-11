@@ -324,7 +324,8 @@ class Supervisor:
         self.store.complete(task, status, reason, retry_at=delay,
                             log_path=str(log_path) if log_path else None, log_sha=digest,
                             channel_until=retry_deadline if reason == "http_429" else None,
-                            exit_receipt=exit_receipt)
+                            exit_receipt=exit_receipt,
+                            shared_budget=(self.config.shared_failure_limit, self.config.shared_failure_seconds))
 
     def _retry_deadline(self, task, retry_after):
         base = min(self.config.retry_cap_seconds,

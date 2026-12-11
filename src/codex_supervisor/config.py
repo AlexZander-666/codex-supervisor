@@ -16,6 +16,8 @@ class SupervisorConfig:
     retry_base_seconds: float = 30
     retry_cap_seconds: float = 600
     codex_bin: str = "codex"
+    shared_failure_limit: int = 3
+    shared_failure_seconds: float = 3600
     max_attempts: int = 5
     retry_budget_seconds: float = 3600
     worker_timeout_seconds: float = 1200
@@ -48,6 +50,8 @@ def load_config(project_root: Path) -> SupervisorConfig:
         scheduler_interval_seconds=float(os.environ.get(prefix + "TICK_SECONDS", "2")),
         retry_base_seconds=float(os.environ.get(prefix + "RETRY_BASE_SECONDS", "30")),
         retry_cap_seconds=float(os.environ.get(prefix + "RETRY_CAP_SECONDS", "600")),
+        shared_failure_limit=int(os.environ.get(prefix + "SHARED_FAILURE_LIMIT", "3")),
+        shared_failure_seconds=float(os.environ.get(prefix + "SHARED_FAILURE_SECONDS", "3600")),
         max_attempts=int(os.environ.get(prefix + "MAX_ATTEMPTS", "5")),
         retry_budget_seconds=float(os.environ.get(prefix + "RETRY_BUDGET_SECONDS", "3600")),
         worker_timeout_seconds=float(os.environ.get(prefix + "WORKER_TIMEOUT_SECONDS", "1200")),
@@ -59,8 +63,8 @@ def load_config(project_root: Path) -> SupervisorConfig:
         minimum_memory_free=int(os.environ.get(prefix + "MINIMUM_MEMORY_FREE", str(128 * 1024 * 1024))),
     )
     if min(config.max_concurrency, config.scheduler_interval_seconds, config.retry_base_seconds,
-           config.retry_cap_seconds, config.max_attempts, config.retry_budget_seconds,
-           config.worker_timeout_seconds) <= 0 or config.lease_seconds <= config.scheduler_interval_seconds * 2:
+           config.retry_cap_seconds, config.max_attempts, config.retry_budget_seconds, config.shared_failure_limit,
+           config.shared_failure_seconds, config.worker_timeout_seconds) <= 0 or config.lease_seconds <= config.scheduler_interval_seconds * 2:
         raise ValueError("invalid concurrency, time limit, or lease configuration")
     if not all(isinstance(key, str) and type(limit) is int and limit >= 0
                for key, limit in config.channel_limits.items()):
