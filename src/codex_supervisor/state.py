@@ -218,10 +218,12 @@ class StateStore:
                 "json_extract(t.payload_json,'$.prompt')=?) ORDER BY t.id", (channel, marker, payload["prompt"]))
             for row in prior:
                 old_payload = json.loads(row["payload_json"])
-                same_target = row["session_id"] == session_id
-                same_claim = old_payload.get("claim", {}).get("input_manifest_hash") == (
-                    payload.get("claim", {}).get("input_manifest_hash"))
-                same_body = same_target and same_claim and old_payload["prompt"] == payload["prompt"]
+                # Unknown adapter fields may carry attachment hashes, transformations or account
+                # targets. Only controls that are known not to enter the outbound message can differ.
+                controls = {"external_marker", "retry_policy", "retry_safe", "slots", "dependencies"}
+                same_body = (row["session_id"] == session_id and
+                             {k: v for k, v in old_payload.items() if k not in controls} ==
+                             {k: v for k, v in payload.items() if k not in controls})
                 if marker is not None and marker == old_payload.get("external_marker"):
                     if not same_body:
                         raise ValueError("external marker has different frozen content")

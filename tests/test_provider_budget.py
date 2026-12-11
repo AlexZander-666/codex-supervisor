@@ -47,10 +47,10 @@ def test_shared_error_survives_fresh_task_ids_restart_and_stale_health(tmp_path)
 
 def test_unknown_send_new_command_preserves_original_and_detects_marker_conflict(tmp_path):
     store = StateStore(tmp_path/"ledger.db")
-    def create(prompt, marker):
+    def create(prompt, marker, **extra):
         return store.create_task(kind=TaskKind.EXEC_PROMPT, cwd=str(tmp_path),
                                  payload={"prompt":prompt, "channel":"web", "external_marker":marker,
-                                          "external_delivery":True},priority=50)
+                                          "external_delivery":True, **extra},priority=50)
     first = create("frozen proof question", "stable-1")
     job, = store.claim("leader",1,20,{})
     assert store.bind_process(job,123,"fixture",tmp_path/"log")
@@ -60,6 +60,8 @@ def test_unknown_send_new_command_preserves_original_and_detects_marker_conflict
     import pytest
     with pytest.raises(ValueError,match="different frozen"):
         create("changed question","stable-1")
+    with pytest.raises(ValueError,match="different frozen"):
+        create("frozen proof question","stable-1",attachment_sha256="e" * 64)
     with pytest.raises(ValueError,match="awaiting reconciliation"):
         create("frozen proof question","different-marker")
     assert store.claim("restarted",1,20,{}) == []
